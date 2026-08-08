@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>__TITLE__</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0e1116; overflow: hidden;
+    font: 13px/1.4 ui-sans-serif, -apple-system, "Segoe UI", sans-serif; color: #c9d1d9; }
+  #stage { width: 100vw; height: 100vh; display: block; cursor: grab; }
+  #stage.dragging { cursor: grabbing; }
+  #branches { fill: none; stroke: #3d4653; stroke-width: 1.1; vector-effect: non-scaling-stroke; }
+  #leaders { fill: none; stroke: #232a34; stroke-width: 0.6; vector-effect: non-scaling-stroke; }
+  #lineage { fill: none; stroke: #ffcb47; stroke-width: 2.4; vector-effect: non-scaling-stroke;
+    stroke-linecap: round; }
+  #sprites image, #focus image { image-rendering: pixelated; }
+  #labels text { fill: #8b949e; font-size: 9px; dominant-baseline: middle; }
+  #tip { position: fixed; pointer-events: none; padding: 6px 9px; border-radius: 6px;
+    background: rgba(20,24,31,.94); border: 1px solid #30363d; white-space: nowrap;
+    display: none; z-index: 5; box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+  #tip b { color: #ffcb47; font-weight: 600; }
+  #tip span { color: #6e7681; margin-left: 6px; }
+  #hud { position: fixed; left: 14px; bottom: 12px; color: #6e7681; z-index: 5; }
+  #hud h1 { font-size: 13px; margin: 0 0 3px; color: #c9d1d9; font-weight: 600; }
+  #hud p { margin: 0; }
+  #panel { position: fixed; top: 12px; left: 14px; z-index: 6; width: 232px; }
+  #search { width: 100%; box-sizing: border-box; padding: 7px 9px; border-radius: 6px;
+    background: rgba(20,24,31,.94); border: 1px solid #30363d; color: #c9d1d9;
+    font: inherit; outline: none; }
+  #search:focus { border-color: #ffcb47; }
+  #results { margin-top: 4px; border-radius: 6px; overflow: hidden; display: none;
+    background: rgba(20,24,31,.97); border: 1px solid #30363d; }
+  #results div { padding: 5px 9px; cursor: pointer; display: flex; align-items: center; gap: 7px; }
+  #results div.on, #results div:hover { background: #1f2630; color: #ffcb47; }
+  #results img { width: 20px; height: 20px; image-rendering: pixelated; }
+  #views { margin-top: 6px; display: flex; gap: 0; }
+  #views button { flex: 1; padding: 5px 0; background: rgba(20,24,31,.94); color: #6e7681;
+    border: 1px solid #30363d; font: inherit; cursor: pointer; }
+  #views button:first-child { border-radius: 6px 0 0 6px; }
+  #views button:last-child { border-radius: 0 6px 6px 0; border-left: none; }
+  #views button.on { color: #ffcb47; background: #1f2630; }
+</style>
+</head>
+<body>
+<svg id="stage"><g id="scene">
+  <path id="leaders"></path>
+  <path id="branches"></path>
+  <path id="lineage"></path>
+  <g id="sprites"></g>
+  <g id="labels"></g>
+  <g id="focus"></g>
+</g></svg>
+<div id="panel">
+  <input id="search" type="text" placeholder="Search a Pokemon..." autocomplete="off" spellcheck="false">
+  <div id="results"></div>
+  <div id="views">
+    <button id="btn-radial" class="on">radial</button>
+    <button id="btn-rect">rectangular</button>
+  </div>
+</div>
+<div id="tip"></div>
+<div id="hud">
+  <h1>__TITLE__</h1>
+  <p>__SUBTITLE__</p>
+  <p>scroll to zoom &middot; drag to pan &middot; hover for lineage &middot; esc to clear</p>
+</div>
+<script>
+const DATA = __PAYLOAD__;
+const SPRITES = __SPRITES__;
+const MISSING = "__PLACEHOLDER__";
+const NS = "http://www.w3.org/2000/svg";
+const TAU = Math.PI * 2;
+
+const stage = document.getElementById("stage");
+const scene = document.getElementById("scene");
+const tip = document.getElementById("tip");
+const focus = document.getElementById("focus");
+const labels = document.getElementById("labels");
+const lineage = document.getElementById("lineage");
+const branchPath = document.getElementById("branches");
+const leaderPath = document.getElementById("leaders");
+const spriteLayer = document.getElementById("sprites");
+
+const N = DATA.leaves.length;
+const RIM = DATA.rim;
+const RECT = DATA.rect;
+const ROW = RECT.height / N;
+
+function uri(leaf) { return SPRITES[leaf.id] || MISSING; }
+
+// Each view answers the same handful of geometric questions, so everything below
+// -- hover, lineage, labels, search -- is written once against this interface.
+const VIEWS = {
+  radial: {
+    branches: DATA.branches, leaders: DATA.leaders, sprite: DATA.sprite,
+    nodeXY: function (v) {
+      const r = DATA.radius[v], a = DATA.angle[v];
+      return [r * Math.cos(a), r * Math.sin(a)];
+    },
+    leafXY: function (i) {
+      const a = DATA.angle[DATA.leaves[i].node];
+      return [RIM * Math.cos(a), RIM * Math.sin(a)];
+    },
+    segment: function (p, c) {
+      const rp = DATA.radius[p], ap = DATA.angle[p];
+      const rc = DATA.radius[c], ac = DATA.angle[c];
+      const xe = rc * Math.cos(ac), ye = rc * Math.sin(ac);
+      if (rp < 0.5) return "M0 0L" + xe + " " + ye;
+      const x0 = rp * Math.cos(ap), y0 = rp * Math.sin(ap);
+      const x1 = rp * Math.cos(ac), y1 = rp * Math.sin(ac);
+      const large = Math.abs(ac - ap) > Math.PI ? 1 : 0;
+      const sweep = ac > ap ? 1 : 0;
+      return "M" + x0 + " " + y0 + "A" + rp + " " + rp + " 0 " + large + " " + sweep
+        + " " + x1 + " " + y1 + "L" + xe + " " + ye;
+    },
+    // Leaves sit at uniform angles, so the nearest one is an O(1) lookup
+    // rather than 1252 hit targets.
+    pick: function (wx, wy) {
+      const r = Math.hypot(wx, wy);
+      if (r < RIM * 0.45 || r > RIM + this.sprite * 4) return -1;
+      let a = Math.atan2(wy, wx);
+      if (a < 0) a += TAU;
+      return Math.min(N - 1, Math.floor((a / TAU) * N));
+    },
+    fit: function (w, h) {
+      return { k: Math.min(w, h) / (2 * (RIM + this.sprite) * 1.06), cx: 0, cy: 0 };
+    },
+    labelXY: function (i) {
+      const a = DATA.angle[DATA.leaves[i].node], d = RIM + this.sprite * 0.8;
+      return [d * Math.cos(a), d * Math.sin(a)];
+    },
+    labelRotate: function (i) {
+      const a = DATA.angle[DATA.leaves[i].node];
+      return { deg: a * 180 / Math.PI, flip: Math.cos(a) < 0 };
+    }
+  },
+  rect: {
+    branches: RECT.branches, leaders: RECT.leaders, sprite: RECT.sprite,
+    nodeXY: function (v) { return [RECT.x[v], RECT.y[v]]; },
+    leafXY: function (i) { return [RECT.width, RECT.y[DATA.leaves[i].node]]; },
+    segment: function (p, c) {
+      return "M" + RECT.x[p] + " " + RECT.y[p] + "V" + RECT.y[c] + "H" + RECT.x[c];
+    },
+    // Rows are a uniform pitch, so this is the same O(1) lookup as the radial atan2.
+    pick: function (wx, wy) {
+      if (wx < -this.sprite * 2 || wx > RECT.width + this.sprite * 6) return -1;
+      const i = Math.floor(wy / ROW);
+      return i < 0 || i >= N ? -1 : i;
+    },
+    fit: function (w, h) {
+      const pad = this.sprite * 3;
+      return {
+        k: Math.min(w / (RECT.width + pad), h / (RECT.height + pad)),
+        cx: RECT.width / 2, cy: RECT.height / 2
+      };
+    },
+    labelXY: function (i) {
+      return [RECT.width + this.sprite * 0.9, RECT.y[DATA.leaves[i].node]];
+    },
+    labelRotate: function () { return { deg: 0, flip: false }; }
+  }
+};
+
+let view = VIEWS.radial;
+let k = 1, tx = 0, ty = 0;
+let hovered = -1, pinned = -1;
+
+function apply() {
+  scene.setAttribute("transform", "translate(" + tx + "," + ty + ") scale(" + k + ")");
+}
+
+// Sprites are positioned once per view and never touched during zoom or pan.
+function placeSprites() {
+  const size = view.sprite;
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < N; i++) {
+    const xy = view.leafXY(i);
+    const node = document.createElementNS(NS, "image");
+    node.setAttribute("href", uri(DATA.leaves[i]));
+    node.setAttribute("x", (xy[0] - size / 2).toFixed(1));
+    node.setAttribute("y", (xy[1] - size / 2).toFixed(1));
+    node.setAttribute("width", size.toFixed(1));
+    node.setAttribute("height", size.toFixed(1));
+    frag.appendChild(node);
+  }
+  spriteLayer.textContent = "";
+  spriteLayer.appendChild(frag);
+}
+
+function reset() {
+  const w = window.innerWidth, h = window.innerHeight;
+  const f = view.fit(w, h);
+  k = f.k * 0.98;
+  tx = w / 2 - f.cx * k;
+  ty = h / 2 - f.cy * k;
+  apply();
+}
+
+function setView(name) {
+  view = VIEWS[name];
+  branchPath.setAttribute("d", view.branches);
+  leaderPath.setAttribute("d", view.leaders);
+  placeSprites();
+  reset();
+  show(-1);
+  scheduleLabels();
+  document.getElementById("btn-radial").classList.toggle("on", name === "radial");
+  document.getElementById("btn-rect").classList.toggle("on", name === "rect");
+}
+
+document.getElementById("btn-radial").onclick = function () { setView("radial"); };
+document.getElementById("btn-rect").onclick = function () { setView("rect"); };
+
+window.addEventListener("resize", function () { reset(); scheduleLabels(); });
+
+stage.addEventListener("wheel", function (e) {
+  e.preventDefault();
+  const next = Math.min(80, Math.max(0.005, k * Math.exp(-e.deltaY * 0.002)));
+  // Keep the point under the cursor fixed.
+  tx = e.clientX - (e.clientX - tx) * (next / k);
+  ty = e.clientY - (e.clientY - ty) * (next / k);
+  k = next;
+  apply();
+  redrawFocus();
+  scheduleLabels();
+}, { passive: false });
+
+let dragging = false, lastX = 0, lastY = 0;
+stage.addEventListener("pointerdown", function (e) {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  stage.classList.add("dragging");
+  stage.setPointerCapture(e.pointerId);
+});
+stage.addEventListener("pointerup", function (e) {
+  dragging = false;
+  stage.classList.remove("dragging");
+  stage.releasePointerCapture(e.pointerId);
+});
+
+stage.addEventListener("pointermove", function (e) {
+  if (dragging) {
+    tx += e.clientX - lastX; ty += e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    apply();
+    redrawFocus();
+    scheduleLabels();
+    return;
+  }
+  const index = view.pick((e.clientX - tx) / k, (e.clientY - ty) / k);
+  if (index !== hovered) { hovered = index; show(index); }
+  if (index >= 0) placeTip(e.clientX, e.clientY);
+});
+stage.addEventListener("pointerleave", function () { hovered = -1; show(-1); });
+stage.addEventListener("click", function (e) {
+  const index = view.pick((e.clientX - tx) / k, (e.clientY - ty) / k);
+  if (index >= 0) { pinned = index; show(index); }
+});
+
+function placeTip(clientX, clientY) {
+  tip.style.left = (clientX + 16) + "px";
+  tip.style.top = (clientY + 14) + "px";
+}
+
+// The highlighted leaf is whichever is under the cursor, falling back to the
+// pinned one so a search result survives the mouse moving away.
+function show(index) {
+  const target = index >= 0 ? index : pinned;
+  focus.textContent = "";
+  if (target < 0) {
+    lineage.setAttribute("d", "");
+    tip.style.display = "none";
+    return;
+  }
+  const leaf = DATA.leaves[target];
+  let node = leaf.node, path = "";
+  while (DATA.parent[node] >= 0) {
+    path += view.segment(DATA.parent[node], node);
+    node = DATA.parent[node];
+  }
+  lineage.setAttribute("d", path);
+
+  const big = 46 / k;
+  const xy = view.leafXY(target);
+  const image = document.createElementNS(NS, "image");
+  image.setAttribute("href", uri(leaf));
+  image.setAttribute("x", xy[0] - big / 2);
+  image.setAttribute("y", xy[1] - big / 2);
+  image.setAttribute("width", big);
+  image.setAttribute("height", big);
+  focus.appendChild(image);
+
+  tip.innerHTML = "<b></b><span></span>";
+  tip.firstChild.textContent = leaf.name;
+  tip.lastChild.textContent = "#" + leaf.id;
+  tip.style.display = "block";
+  if (index < 0) placeTip(xy[0] * k + tx, xy[1] * k + ty);
+}
+
+function redrawFocus() {
+  if (hovered >= 0 || pinned >= 0) show(hovered);
+}
+
+document.addEventListener("keydown", function (e) {
+  if (e.key === "Escape") {
+    pinned = -1; hovered = -1; show(-1);
+    search.value = ""; matches = []; renderResults();
+    search.blur();
+  }
+});
+
+// Labels are the one thing that must write to the DOM on zoom, so they are
+// debounced to zoom-end and limited to what is actually on screen.
+let labelTimer = 0;
+function scheduleLabels() {
+  clearTimeout(labelTimer);
+  labelTimer = setTimeout(renderLabels, 140);
+}
+function renderLabels() {
+  labels.textContent = "";
+  if (k * view.sprite < 26) return;
+  const w = window.innerWidth, h = window.innerHeight;
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < N; i++) {
+    const xy = view.labelXY(i);
+    const sx = xy[0] * k + tx, sy = xy[1] * k + ty;
+    if (sx < -40 || sy < -40 || sx > w + 40 || sy > h + 40) continue;
+    const rot = view.labelRotate(i);
+    const text = document.createElementNS(NS, "text");
+    text.setAttribute("transform", "translate(" + xy[0] + "," + xy[1] + ") rotate("
+      + (rot.deg + (rot.flip ? 180 : 0)) + ") scale(" + (1 / k) + ")");
+    text.setAttribute("text-anchor", rot.flip ? "end" : "start");
+    text.textContent = DATA.leaves[i].name;
+    frag.appendChild(text);
+  }
+  labels.appendChild(frag);
+}
+
+// Search: substring match, best 12, click or Enter to fly there.
+const search = document.getElementById("search");
+const results = document.getElementById("results");
+let matches = [], cursor = 0;
+
+function renderResults() {
+  results.textContent = "";
+  if (!matches.length) { results.style.display = "none"; return; }
+  matches.forEach(function (index, row) {
+    const leaf = DATA.leaves[index];
+    const item = document.createElement("div");
+    if (row === cursor) item.className = "on";
+    const img = document.createElement("img");
+    img.src = uri(leaf);
+    const span = document.createElement("span");
+    span.textContent = leaf.name;
+    item.appendChild(img);
+    item.appendChild(span);
+    item.onclick = function () { flyTo(index); };
+    results.appendChild(item);
+  });
+  results.style.display = "block";
+}
+
+search.addEventListener("input", function () {
+  const query = search.value.trim().toLowerCase();
+  matches = [];
+  cursor = 0;
+  if (query) {
+    const starts = [], contains = [];
+    for (let i = 0; i < N && starts.length + contains.length < 60; i++) {
+      const name = DATA.leaves[i].name.toLowerCase();
+      const at = name.indexOf(query);
+      if (at === 0) starts.push(i);
+      else if (at > 0) contains.push(i);
+    }
+    matches = starts.concat(contains).slice(0, 12);
+  }
+  renderResults();
+});
+
+search.addEventListener("keydown", function (e) {
+  if (!matches.length) return;
+  if (e.key === "ArrowDown") { cursor = (cursor + 1) % matches.length; renderResults(); e.preventDefault(); }
+  else if (e.key === "ArrowUp") { cursor = (cursor + matches.length - 1) % matches.length; renderResults(); e.preventDefault(); }
+  else if (e.key === "Enter") { flyTo(matches[cursor]); e.preventDefault(); }
+});
+
+// Ease the transform rather than jumping, so it stays obvious where the tip is
+// relative to where you were looking.
+let flight = 0;
+function flyTo(index) {
+  pinned = index;
+  results.style.display = "none";
+  search.blur();
+
+  const xy = view.leafXY(index);
+  const target = { k: Math.max(k, 7), tx: 0, ty: 0 };
+  target.tx = window.innerWidth / 2 - xy[0] * target.k;
+  target.ty = window.innerHeight / 2 - xy[1] * target.k;
+
+  const from = { k: k, tx: tx, ty: ty };
+  const started = performance.now();
+  cancelAnimationFrame(flight);
+  (function step(now) {
+    const t = Math.min(1, (now - started) / 420);
+    const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    k = from.k + (target.k - from.k) * e;
+    tx = from.tx + (target.tx - from.tx) * e;
+    ty = from.ty + (target.ty - from.ty) * e;
+    apply();
+    if (t < 1) flight = requestAnimationFrame(step);
+    else { show(-1); scheduleLabels(); }
+  })(performance.now());
+}
+
+// Last, not at the point of definition: setView touches state declared further
+// down, and a temporal dead zone here aborts the whole script, taking the zoom
+// and hover listeners with it.
+setView("radial");
+</script>
+</body>
+</html>

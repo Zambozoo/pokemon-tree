@@ -1,0 +1,2 @@
+[console_scripts]
+pokemon-tree = pokemon_tree.cli:main

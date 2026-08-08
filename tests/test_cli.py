@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+import base64
+import json
+import re
+
+import pytest
+
+from pokemon_tree.cli import DEFAULT_EXCLUDE, build_parser, main
+from pokemon_tree.pokeapi import distil
+from pokemon_tree.tree import from_newick
+
+# A 1x1 transparent PNG, enough to prove the cache path is taken.
+PIXEL = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+    "+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+
+NAMES = [
+    "bulbasaur", "ivysaur", "venusaur", "charmander", "charmeleon", "charizard",
+    "squirtle", "wartortle", "blastoise", "caterpie", "metapod", "butterfree",
+    "weedle", "kakuna", "beedrill", "pidgey", "pidgeotto", "pidgeot",
+]
+
+
+TYPES = ["grass", "fire", "water", "bug", "normal", "flying", "poison"]
+MOVES = ["tackle", "growl", "vine-whip", "ember", "bubble", "gust", "sleep-powder",
+         "string-shot", "quick-attack", "sand-attack", "harden", "leech-seed"]
+
+
+def payload(index: int, name: str) -> dict:
+    """A response shaped like PokeAPI's, minus the ~400 KB of URL boilerplate."""
+    return {
+        "name": name,
+        "species": {"name": name.split("-")[0]},
+        "forms": [{"name": name}],
+        "types": [{"type": {"name": TYPES[index % len(TYPES)]}}],
+        "abilities": [{"ability": {"name": f"ability-{index % 5}"}}],
+        "stats": [
+            {"stat": {"name": stat}, "base_stat": 30 + (index * (i + 3)) % 90}
+            for i, stat in enumerate(["hp", "attack", "defense", "speed"])
+        ],
+        "height": 5 + index % 11,
+        "weight": 60 + index * 7,
+        "base_experience": 60 + index,
+        "held_items": [],
+        "moves": [
+            {
+                "move": {"name": MOVES[(index + i) % len(MOVES)]},
+                "version_group_details": [
+                    {
+                        "level_learned_at": (index + i) % 40,
+                        "move_learn_method": {"name": "level-up"},
+                        "version_group": {"name": f"g{v}"},
+                    }
+                    for v in range(3)
+                ],
+            }
+            for i in range(4 + index % 5)
+        ],
+    }
+
+
+@pytest.fixture
+def cache(tmp_path):
+    """A fully populated cache, so nothing in the pipeline reaches the network."""
+    directory = tmp_path / "cache"
+    (directory / "sprites").mkdir(parents=True)
+    directory.joinpath("records.json").write_text(
+        json.dumps(
+            {
+                str(i + 1): {"name": name, "text": distil(payload(i, name))}
+                for i, name in enumerate(NAMES)
+            }
+        )
+    )
+    for i in range(len(NAMES)):
+        (directory / "sprites" / f"{i + 1}.png").write_bytes(PIXEL)
+    return directory
+
+
+def test_end_to_end_from_cache(tmp_path, cache, caplog):
+    output = tmp_path / "tree.html"
+    newick = tmp_path / "tree.nwk"
+    code = main(
+        [
+            "--cache-dir", str(cache),
+            "--limit", str(len(NAMES)),
+            "-o", str(output),
+            "--newick", str(newick),
+            "--verify",
+        ]
+    )
+    assert code == 0
+
+    html = output.read_text()
+    assert html.startswith("<!DOCTYPE html>")
+    assert "data:image/png;base64," in html
+    assert f"{len(NAMES)} taxa" in html
+
+    tree = from_newick(newick.read_text())
+    assert set(tree.labels) == set(NAMES)
+
+
+def test_output_directory_is_created_and_nothing_else_is_left(tmp_path, cache):
+    output = tmp_path / "nested" / "deeper" / "tree.html"
+    assert main(["--cache-dir", str(cache), "--limit", "8", "-o", str(output)]) == 0
+    assert list(output.parent.iterdir()) == [output]
+
+
+def test_duplicate_names_are_refused(tmp_path):
+    directory = tmp_path / "cache"
+    directory.mkdir()
+    directory.joinpath("records.json").write_text(
+        json.dumps(
+            {
+                str(i + 1): {"name": name, "text": distil(payload(i, name))}
+                for i, name in enumerate(["pikachu", "pikachu", "raichu", "pichu"])
+            }
+        )
+    )
+    with pytest.raises(SystemExit, match="duplicate names"):
+        main(["--cache-dir", str(directory), "--limit", "4", "-o", str(tmp_path / "o.html")])
+
+
+def test_checkpoints_track_the_best_tree_so_far(tmp_path, cache):
+    checkpoint = tmp_path / "ckpt.json"
+    main(
+        [
+            "--cache-dir", str(cache),
+            "--limit", str(len(NAMES)),
+            "-o", str(tmp_path / "tree.html"),
+            "--checkpoint", str(checkpoint),
+        ]
+    )
+    state = json.loads(checkpoint.read_text())
+    assert state["ssq"] > 0
+    assert from_newick(state["newick"]).n_leaves == len(NAMES)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("compressor", ["deflate", "bz2", "lzma"])
+def test_every_compressor_runs(tmp_path, cache, compressor):
+    output = tmp_path / f"{compressor}.html"
+    assert main(
+        [
+            "--cache-dir", str(cache),
+            "--limit", "10",
+            "--compressor", compressor,
+            "-o", str(output),
+        ]
+    ) == 0
+    assert output.stat().st_size > 0
+
+
+def test_parser_defaults_match_the_documented_cli():
+    args = build_parser().parse_args([])
+    assert str(args.output) == "pokemon_tree.html"
+    assert (args.concurrency, args.rps, args.timeout, args.max_retries) == (8, 20.0, 10.0, 5)
+    assert args.compressor == "deflate"
+    assert args.weight_floor == 0.0
+    assert args.spr and args.spr_radius == 3
+    assert args.radius == 1500.0
+    assert args.cache_dir is None and not args.refresh
+    assert args.exclude == list(DEFAULT_EXCLUDE)
+
+
+def test_the_default_exclusions_are_precise_about_which_taxa_they_drop():
+    """.*-mega.* must not swallow meganium or yanmega; the hyphen is the whole
+    reason these are regexes and not substrings."""
+    pattern = re.compile("|".join(f"(?:{p})" for p in DEFAULT_EXCLUDE))
+    dropped = [
+        "charizard-mega-x", "absol-mega-z", "zeraora-mega", "charizard-gmax",
+        "snorlax-gmax", "koraidon-limited-build", "miraidon-glide-mode",
+    ]
+    kept = ["meganium", "yanmega", "charizard", "vulpix-alola", "wooper-paldea"]
+    assert all(pattern.fullmatch(name) for name in dropped)
+    assert not any(pattern.fullmatch(name) for name in kept)
+
+
+def test_excluding_nothing_is_possible():
+    """--exclude with no arguments keeps every taxon, including the forms."""
+    assert build_parser().parse_args(["--exclude"]).exclude == []

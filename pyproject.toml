@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pokemon-tree"
+version = "0.1.0"
+description = "Phylogenetic tree of Pokemon names via Normalized Compression Distance and Fitch-Margoliash"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+pokemon-tree = "pokemon_tree.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pokemon_tree = ["template.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
