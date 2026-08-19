@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import re
 import sys
@@ -16,7 +17,7 @@ from .pokeapi import fetch_records, pokemon_ids
 from .rearrange import optimise
 from .render import render
 from .sprites import fetch_sprites
-from .tree import to_newick
+from .tree import from_newick, reorder_leaves, to_newick
 from .wls import LeastSquares, weights
 
 log = logging.getLogger("pokemon_tree")
@@ -57,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--cache-dir",
         type=Path,
         help="persist names and sprites here; without it nothing touches disk "
-        "except the output file",
+        "except the output file and the checkpoint",
     )
     parser.add_argument("--refresh", action="store_true", help="ignore cached data")
     parser.add_argument("--limit", type=int, help="use only the first N ids")
@@ -98,7 +99,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--radius", type=float, default=1500.0)
     parser.add_argument("--newick", type=Path, help="also write the fitted tree")
-    parser.add_argument("--checkpoint", type=Path, help="best-so-far tree, per pass")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        help="best-so-far tree, per pass; defaults to the output name with a "
+        ".ckpt.json suffix",
+    )
+    parser.add_argument(
+        "--no-checkpoint",
+        dest="checkpointing",
+        action="store_false",
+        help="do not write a checkpoint, leaving an interrupted run unresumable",
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        metavar="CHECKPOINT",
+        help="start from the tree in this checkpoint instead of neighbour-joining; "
+        "the taxa must match, so pass the same --limit and --exclude as the run "
+        "that wrote it",
+    )
     parser.add_argument(
         "--verify",
         action="store_true",
@@ -115,6 +135,12 @@ def main(argv: list[str] | None = None) -> int:
         format="%(message)s",
         stream=sys.stderr,
     )
+
+    checkpoint = None
+    if args.checkpointing:
+        checkpoint = args.checkpoint or args.output.with_suffix(".ckpt.json")
+        # The first pass writes long before render creates the output directory.
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
 
     ids = pokemon_ids(args.limit)
     fetch = {
@@ -156,13 +182,26 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     engine = LeastSquares(distances, weights(distances, args.weight_floor))
-    log.info("neighbour-joining %d taxa", len(labels))
-    seed = neighbour_join(distances, labels)
+    if args.resume:
+        state = json.loads(args.resume.read_text())
+        try:
+            seed = reorder_leaves(from_newick(state["newick"]), labels)
+        except ValueError as error:
+            raise SystemExit(f"cannot resume from {args.resume}: {error}") from error
+        log.info(
+            "resuming from %s: pass %d, SSQ %.10g",
+            args.resume, state["pass"], state["ssq"],
+        )
+    else:
+        log.info("neighbour-joining %d taxa", len(labels))
+        seed = neighbour_join(distances, labels)
     log.info("optimising under Fitch-Margoliash weighted least squares")
+    if checkpoint:
+        log.info("  checkpointing to %s; --resume it if this run is cut short", checkpoint)
     fit = optimise(
         engine,
         seed,
-        checkpoint=args.checkpoint,
+        checkpoint=checkpoint,
         verify=args.verify,
         spr=args.spr,
         spr_radius=args.spr_radius,

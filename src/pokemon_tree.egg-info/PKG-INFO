@@ -10,8 +10,8 @@ Requires-Dist: pytest>=7; extra == "dev"
 
 # Pokémon Tree
 
-A repository that applies the [Normalized Compression Distance](https://en.wikipedia.org/wiki/Normalized_compression_distance) and the [Fitch-Margoliash Method](https://en.wikipedia.org/wiki/Distance_matrices_in_phylogeny#Fitch%E2%80%93Margoliash_method) to [PokéAPI](https://pokeapi.co/) data to generate a phylogenetic tree.
 
+A repository that applies the [Normalized Compression Distance](https://en.wikipedia.org/wiki/Normalized_compression_distance) and the [Fitch-Margoliash Method](https://en.wikipedia.org/wiki/Distance_matrices_in_phylogeny#Fitch%E2%80%93Margoliash_method) to [PokéAPI](https://pokeapi.co/) data to generate a phylogenetic tree.
 Each API response is distilled to a ~2 KB record — name, species, forms, types,
 abilities, base stats, height, weight, held items, and every move together with how and at
 what level it is learned — and the tree clusters those records by how well they compress
@@ -36,7 +36,8 @@ pokemon-tree [-o pokemon_tree.html] [--cache-dir DIR] [--refresh] [--limit N]
              [--concurrency 8] [--rps 20] [--timeout 10] [--max-retries 5]
              [--compressor {deflate,bz2,lzma}] [--weight-floor 0.0]
              [--no-spr] [--spr-radius 3] [--radius 1500]
-             [--newick FILE] [--checkpoint FILE] [--verify] [-v]
+             [--newick FILE] [--checkpoint FILE] [--no-checkpoint]
+             [--resume FILE] [--verify] [-v]
 ```
 
 - `--cache-dir DIR` persists only the distilled artifacts — `records.json` (~1.2 MB) and
@@ -51,7 +52,22 @@ pokemon-tree [-o pokemon_tree.html] [--cache-dir DIR] [--refresh] [--limit N]
   pairs. It is cheap, and it is the only real defense against a silent error in the
   matrix assembly.
 - `--checkpoint FILE` writes the best tree so far after every pass, via a temp file and
-  `os.replace`, so an interrupted run never leaves a truncated Newick string.
+  `os.replace`, so an interrupted run never leaves a truncated Newick string. It is **on by
+  default**, beside the output as `pokemon_tree.ckpt.json`, because the runs worth resuming
+  are the unattended ones where nobody thought to ask for it. `--no-checkpoint` turns it
+  off. The first Ctrl-C finishes the pass in flight, checkpoints, and renders what it has;
+  a second exits at once.
+- `--resume FILE` seeds the search from a checkpoint instead of neighbour-joining, so a run
+  that was killed — Ctrl-C, a crash, a power cut — picks up where it stopped:
+
+  ```
+  pokemon-tree --spr-radius 100                                  # dies at pass 40
+  pokemon-tree --spr-radius 100 --resume pokemon_tree.ckpt.json  # carries on from 40
+  ```
+
+  The taxa have to match, which means passing the same `--limit` and `--exclude` as the run
+  that wrote the file; a mismatch is refused rather than quietly refitted. Only the topology
+  search is skipped — the NCD matrix is recomputed on resume.
 
 `numpy` is the only runtime dependency. The fetch layer is stdlib `http.client`.
 

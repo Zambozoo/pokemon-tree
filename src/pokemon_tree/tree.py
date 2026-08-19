@@ -259,6 +259,9 @@ def from_newick(text: str) -> Tree:
             i = j
 
     n_leaves = len(labels)
+    # Parens are numbered as they open, which puts the root first; the fit needs
+    # it last so that nodes 0..n_nodes-2 are exactly the edges.
+    internal.sort(key=lambda node: node in parent_of, reverse=True)
     remap = {node: n_leaves + k for k, node in enumerate(internal)}
     n_nodes = n_leaves + len(internal)
     parent = np.full(n_nodes, -1, np.int64)
@@ -269,3 +272,36 @@ def from_newick(text: str) -> Tree:
             parent[v] = remap[parent_of[node]]
         lengths[v] = length_of.get(node, 0.0)
     return from_parent(parent, lengths, tuple(labels), n_leaves)
+
+
+def reorder_leaves(tree: Tree, labels: tuple[str, ...]) -> Tree:
+    """Renumber leaves so leaf ``i`` is ``labels[i]``, keeping the topology.
+
+    Leaf index doubles as the distance-matrix row throughout the fit, so a tree
+    parsed from Newick -- where leaves are numbered in the order they happen to
+    appear in the string -- has to be permuted before it can be refitted against
+    a given matrix.
+    """
+    if tree.labels == labels:
+        return tree
+    if sorted(tree.labels[: tree.n_leaves]) != sorted(labels):
+        missing = set(labels) - set(tree.labels[: tree.n_leaves])
+        extra = set(tree.labels[: tree.n_leaves]) - set(labels)
+        raise ValueError(
+            f"leaf labels do not match: {len(missing)} missing, {len(extra)} unexpected"
+            + (f"; e.g. missing {sorted(missing)[0]!r}" if missing else "")
+            + (f"; e.g. unexpected {sorted(extra)[0]!r}" if extra else "")
+        )
+
+    destination = {name: i for i, name in enumerate(labels)}
+    permuted = np.arange(tree.n_nodes)
+    permuted[: tree.n_leaves] = [destination[name] for name in tree.labels[: tree.n_leaves]]
+
+    parent = np.full(tree.n_nodes, -1, np.int64)
+    lengths = np.zeros(tree.n_nodes)
+    for v in range(tree.n_nodes):
+        p = int(tree.parent[v])
+        parent[permuted[v]] = permuted[p] if p >= 0 else -1
+        lengths[permuted[v]] = tree.lengths[v]
+    padded = labels + tree.labels[tree.n_leaves :]
+    return from_parent(parent, lengths, padded, tree.n_leaves)

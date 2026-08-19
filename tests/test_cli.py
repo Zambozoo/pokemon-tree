@@ -104,8 +104,14 @@ def test_end_to_end_from_cache(tmp_path, cache, caplog):
 
 def test_output_directory_is_created_and_nothing_else_is_left(tmp_path, cache):
     output = tmp_path / "nested" / "deeper" / "tree.html"
-    assert main(["--cache-dir", str(cache), "--limit", "8", "-o", str(output)]) == 0
+    args = ["--cache-dir", str(cache), "--limit", "8", "-o", str(output)]
+    assert main([*args, "--no-checkpoint"]) == 0
     assert list(output.parent.iterdir()) == [output]
+
+    # On by default, the checkpoint is the only extra file, and it lands beside
+    # the output even though render creates that directory much later.
+    assert main(args) == 0
+    assert sorted(p.name for p in output.parent.iterdir()) == ["tree.ckpt.json", "tree.html"]
 
 
 def test_duplicate_names_are_refused(tmp_path):
@@ -137,6 +143,53 @@ def test_checkpoints_track_the_best_tree_so_far(tmp_path, cache):
     assert state["ssq"] > 0
     assert from_newick(state["newick"]).n_leaves == len(NAMES)
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_the_default_checkpoint_is_enough_to_resume(tmp_path, cache):
+    """The whole point of defaulting it on: a run nobody thought to make resumable
+    still leaves something --resume can read."""
+    output = tmp_path / "tree.html"
+    common = ["--cache-dir", str(cache), "--limit", str(len(NAMES))]
+    assert main([*common, "-o", str(output)]) == 0
+
+    default = tmp_path / "tree.ckpt.json"
+    assert default.exists()
+    assert main([*common, "-o", str(tmp_path / "b.html"), "--resume", str(default)]) == 0
+
+
+def test_resuming_from_a_converged_checkpoint_holds_the_same_ssq(tmp_path, cache):
+    """The checkpoint's leaves are numbered by Newick parse order, not matrix row,
+    so a botched permutation would refit against the wrong distances and show up
+    here as a worse SSQ."""
+    checkpoint = tmp_path / "ckpt.json"
+    common = ["--cache-dir", str(cache), "--limit", str(len(NAMES))]
+    assert main([*common, "-o", str(tmp_path / "a.html"), "--checkpoint", str(checkpoint)]) == 0
+    converged = json.loads(checkpoint.read_text())["ssq"]
+
+    assert main([*common, "-o", str(tmp_path / "b.html"), "--resume", str(checkpoint)]) == 0
+    resumed = float(re.search(r"SSQ ([\d.e+-]+)", (tmp_path / "b.html").read_text()).group(1))
+    assert resumed == pytest.approx(converged, rel=1e-6)
+
+
+def test_resuming_with_mismatched_taxa_is_refused(tmp_path, cache):
+    checkpoint = tmp_path / "ckpt.json"
+    main(
+        [
+            "--cache-dir", str(cache),
+            "--limit", str(len(NAMES)),
+            "-o", str(tmp_path / "a.html"),
+            "--checkpoint", str(checkpoint),
+        ]
+    )
+    with pytest.raises(SystemExit, match="cannot resume"):
+        main(
+            [
+                "--cache-dir", str(cache),
+                "--limit", str(len(NAMES) - 2),
+                "-o", str(tmp_path / "b.html"),
+                "--resume", str(checkpoint),
+            ]
+        )
 
 
 @pytest.mark.parametrize("compressor", ["deflate", "bz2", "lzma"])

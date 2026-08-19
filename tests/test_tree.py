@@ -8,6 +8,7 @@ from pokemon_tree.tree import (
     from_newick,
     ladderize,
     midpoint_root,
+    reorder_leaves,
     to_newick,
 )
 from pokemon_tree.wls import patristic
@@ -22,6 +23,35 @@ def test_newick_round_trip(n):
     # Parsing may renumber the leaves, so compare distances by label.
     order = [again.labels.index(name) for name in tree.labels]
     assert np.allclose(patristic(again)[np.ix_(order, order)], patristic(tree), atol=1e-8)
+
+
+@pytest.mark.parametrize("n", [4, 7, 12, 40])
+def test_parsing_numbers_the_root_last(n):
+    """Every non-root node must index an edge, so the fit reads nodes 0..n_nodes-2
+    as the edge set and would run off the end if the root sat anywhere else."""
+    tree = from_newick(to_newick(random_tree(n, np.random.default_rng(n))))
+    assert tree.root == tree.n_nodes - 1
+
+
+@pytest.mark.parametrize("n", [4, 7, 12, 40])
+def test_reorder_leaves_renumbers_without_changing_the_tree(n):
+    rng = np.random.default_rng(n)
+    tree = random_tree(n, rng)
+    parsed = from_newick(to_newick(tree))  # renumbered by parse order
+    target = tuple(rng.permutation(np.array(tree.labels[:n])).tolist())
+
+    moved = reorder_leaves(parsed, target)
+    assert moved.labels[:n] == target
+    assert splits(moved) == splits(parsed)
+
+    order = [parsed.labels.index(name) for name in target]
+    assert np.allclose(patristic(moved), patristic(parsed)[np.ix_(order, order)], atol=1e-8)
+
+
+def test_reorder_leaves_refuses_a_different_taxon_set():
+    tree = from_newick("((a:1,b:2):3,(c:4,d:5):6);")
+    with pytest.raises(ValueError, match="leaf labels do not match"):
+        reorder_leaves(tree, ("a", "b", "c", "e"))
 
 
 def test_newick_parses_a_known_string():
